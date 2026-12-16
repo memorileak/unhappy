@@ -175,12 +175,20 @@ export function str(v: unknown): string {
   }
 }
 
-/**
- * Return a single-line, stack-free message chain of an error and its causes, joined by " <- ".
- * Meant for tool/user-facing output; use errstr for logs (stacks, multi-line).
- */
-export function errmsg(err: unknown): string {
-  const seen = new WeakSet<object>();
+function isAggregate(e: unknown): e is AggregateError {
+  return e instanceof AggregateError && Array.isArray(e.errors);
+}
+
+/** Combine multiple errors into one AggregateError (or return the only error as-is). */
+export function aggregate(errors: unknown[], message?: string): Error {
+  const errs = errors.map(ensureError);
+  if (errs.length === 1 && !message) {
+    return errs[0];
+  }
+  return new AggregateError(errs, message ?? `${errs.length} errors occurred`);
+}
+
+function errmsgInner(err: unknown, seen: WeakSet<object>): string {
   const msgs: string[] = [];
   let e: unknown = err;
 
@@ -194,25 +202,31 @@ export function errmsg(err: unknown): string {
       seen.add(e);
     }
     if (e instanceof Error) {
-      msgs.push(
-        e.message ? `${e.name}: ${e.message}` : e.name || "Unknown error",
-      );
+      let m = e.message ? `${e.name}: ${e.message}` : e.name || "Unknown error";
+      if (isAggregate(e) && e.errors.length > 0) {
+        m += ` [${e.errors.map((x) => errmsgInner(x, seen)).join("; ")}]`;
+      }
+      msgs.push(m);
     } else {
       msgs.push(`Non-error thrown: ${str(e)}`);
     }
     e = isObj ? (e as {cause?: unknown}).cause : undefined;
   }
 
-  return msgs.length > 0 ? msgs.join(" <- ") : `Non-error thrown: ${str(err)}`;
+  return msgs.join(" <- ");
 }
 
-/** Return a string representation of an error, including its causes. */
-export function errstr(err: unknown): string {
-  if (err === undefined || err === null) {
-    return `Non-error thrown: ${str(err)}`;
-  }
+/**
+ * Return a single-line, stack-free message chain of an error and its causes, joined by " <- ".
+ * AggregateError members are listed in brackets, separated by "; ".
+ * Meant for tool/user-facing output; use errstr for logs (stacks, multi-line).
+ */
+export function errmsg(err: unknown): string {
+  const out = errmsgInner(err, new WeakSet<object>());
+  return out || `Non-error thrown: ${str(err)}`;
+}
 
-  const seen = new WeakSet<object>();
+function errstrInner(err: unknown, seen: WeakSet<object>): string {
   const strs: string[] = [];
   let e: any = err;
 
@@ -235,10 +249,18 @@ export function errstr(err: unknown): string {
       const header = e.message ? `${e.name}: ${e.message}` : e.name;
       if (!e.stack) {
         s = header || "Unknown error";
-        break takemsg;
+      } else {
+        const stack = e.stack.trim();
+        s =
+          e.message && !stack.includes(header) ? `${header}\n${stack}` : stack;
       }
-      const stack = e.stack.trim();
-      s = e.message && !stack.includes(header) ? `${header}\n${stack}` : stack;
+      if (isAggregate(e) && e.errors.length > 0) {
+        const items = e.errors.map((x, i) => {
+          const body = errstrInner(x, seen).replace(/\n/g, "\n    ");
+          return `  [${i + 1}/${e.errors.length}] ${body}`;
+        });
+        s += `\nAggregated errors:\n${items.join("\n")}`;
+      }
     }
 
     strs.push(s);
@@ -246,4 +268,12 @@ export function errstr(err: unknown): string {
   }
 
   return strs.join("\nCaused by: ");
+}
+
+/** Return a string representation of an error, including its causes and aggregated errors. */
+export function errstr(err: unknown): string {
+  if (err === undefined || err === null) {
+    return `Non-error thrown: ${str(err)}`;
+  }
+  return errstrInner(err, new WeakSet<object>());
 }
