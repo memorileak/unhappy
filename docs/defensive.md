@@ -95,8 +95,8 @@ async function getItems(url: string): Promise<Item[]> {
     assert(res.ok, fmsg(`HTTP ${str(res.status)}`));
     return res.json();
   });
+  trc.push("raw.length", raw?.length); // Push length before checking, so we can see it even if the next assert fails.
   assert(Array.isArray(raw) && raw.length > 0, fmsg("No items", trc));
-  trc.push("raw.length", raw.length);
 
   return raw.map((x: unknown, i: number) =>
     attemptSync(fmsg(`Parse items[${i}]`, trc), () => Item.parse(x)),
