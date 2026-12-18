@@ -47,6 +47,8 @@ try {
 
 The full pattern, with rules, parsing classes and a checklist, is in **[docs/defensive.md](docs/defensive.md)**. Read it first if you are starting a new project.
 
+For code structure (early exits, shallow nesting, small functions), see **[docs/linearity.md](docs/linearity.md)**. For plain JavaScript projects (no TypeScript), use **[docs/linearity-js.md](docs/linearity-js.md)**.
+
 ## API
 
 ### Running code
