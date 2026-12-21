@@ -1,6 +1,6 @@
 # Linear, readable code (TypeScript)
 
-Rules for code that reads top to bottom with minimal branching and nesting, using `unhappy`. Pairs with [defensive.md](./defensive.md). For plain JavaScript, see [linearity-js.md](./linearity-js.md).
+Rules for code that reads top to bottom with minimal branching and nesting, using `unhappy`. Pairs with [defensive.md](./defensive.md). For plain JavaScript, see [linearity-js.md](./linearity-js.md) (it mirrors this file; keep them in sync).
 
 ## Rules
 
@@ -37,24 +37,32 @@ async function processOrder(order: Order | undefined) {
 }
 ```
 
-After:
+After (same behavior: tolerates a missing order, ignores an empty order, logs a failed shipment and continues):
 
 ```ts
-import {assert, attempt, str, Trace} from "unhappy";
+import {errmsg, str, tryCatch} from "unhappy";
 
-async function processOrder(order: Order): Promise<void> {
-  const fmsg = (...m: (string | Trace)[]) => `[processOrder] ${m.join("; ")}`;
-  assert(order.items.length > 0, fmsg("Empty order"));
+async function processOrder(order: Order | undefined): Promise<void> {
+  if (!order) return;
 
   for (const item of order.items.filter(isInStock)) {
-    await attempt(fmsg("Ship item", `id=${str(item.id)}`), () => ship(item));
+    await shipOrLog(item);
   }
 }
 
 function isInStock(item: Item): boolean {
   return item.stock > 0;
 }
+
+async function shipOrLog(item: Item): Promise<void> {
+  const {error} = await tryCatch(() => ship(item));
+  if (error) {
+    console.log(`[shipOrLog] Ship item; id=${str(item.id)}: ${errmsg(error)}`);
+  }
+}
 ```
+
+Refactoring for linearity must not change behavior. If you want a failed shipment to abort the loop instead, that is a behavior change: use `await attempt(fmsg("Ship item", ...), () => ship(item))` and say so explicitly.
 
 ## Checklist
 

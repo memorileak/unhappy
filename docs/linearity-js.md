@@ -1,12 +1,12 @@
 # Linear, readable code (JavaScript)
 
-Plain JavaScript (no types) version of [linearity.md](./linearity.md), using `unhappy`. Pairs with [defensive.md](./defensive.md).
+Plain JavaScript (no types) version of [linearity.md](./linearity.md), using `unhappy`. Pairs with [defensive-js.md](./defensive-js.md). Keep it in sync with the TypeScript version.
 
 ## Rules
 
 1. **Guard clauses first.** Check invalid input or state at the top (`assert`, or an early `return`/`continue`/`throw`), then write the happy path unindented. Never wrap the main logic in `if (ok) { ... }`.
 2. **Max 2 nesting levels** of `if`/`else`/`for`/`while`/`switch`. Deeper? Extract a function or invert with a guard.
-3. **No `else` after `return`/`throw`/`continue`.**
+3. **No `else` after `return`/`throw`/`continue`.** Prefer early exits over `else` chains.
 4. **`async`/`await` only.** No `.then()` chains, no callback-style APIs (wrap them in a Promise once, at the edge).
 5. **No inline anonymous callbacks** beyond trivial one-expression lambdas (`x => x.id`). Anything with statements gets a named function.
 6. **No raw `try/catch`.** Use `attempt`/`attemptSync` to add context and propagate. Use `tryCatch`/`tryCatchSync` and check `error` when you must handle failure locally. Use `unwrapOr` to recover with a fallback.
@@ -37,24 +37,32 @@ async function processOrder(order) {
 }
 ```
 
-After:
+After (same behavior: tolerates a missing order, ignores an empty order, logs a failed shipment and continues):
 
 ```js
-import {assert, attempt, str} from "unhappy";
+const {errmsg, str, tryCatch} = require("unhappy");
 
 async function processOrder(order) {
-  const fmsg = (...m) => `[processOrder] ${m.join("; ")}`;
-  assert(order.items.length > 0, fmsg("Empty order"));
+  if (!order) return;
 
   for (const item of order.items.filter(isInStock)) {
-    await attempt(fmsg("Ship item", `id=${str(item.id)}`), () => ship(item));
+    await shipOrLog(item);
   }
 }
 
 function isInStock(item) {
   return item.stock > 0;
 }
+
+async function shipOrLog(item) {
+  const {error} = await tryCatch(() => ship(item));
+  if (error) {
+    console.log(`[shipOrLog] Ship item; id=${str(item.id)}: ${errmsg(error)}`);
+  }
+}
 ```
+
+Refactoring for linearity must not change behavior. If you want a failed shipment to abort the loop instead, that is a behavior change: use `await attempt(fmsg("Ship item", ...), () => ship(item))` and say so explicitly.
 
 ## Checklist
 
