@@ -1,51 +1,67 @@
+// @ts-expect-error: No up-to-date types
+import objectInspect from "object-inspect";
+
 export type TryCatchResult<T> =
   {error: null; data: T} | {error: Error; data: null};
 
-/** A simple trace object for collecting key-value pairs of context information. */
-export class Trace {
-  static new(): Trace {
-    return new Trace();
-  }
+export type TraceEntry = {
+  func: string;
+  step: string;
+  diag: Record<string, unknown>;
+};
 
-  private data: string[] = [];
+export type FnTraceAt = (step: string) => TraceEntry;
 
-  /** Add a key-value pair to the trace. */
-  push(name: string, value: unknown): void {
-    if (!name) {
-      return;
-    }
-    this.data.push(`${name}=${str(value)}`);
-  }
+export type FnTakeNote = (slice: Record<string, unknown>) => void;
 
-  /** Add multiple key-value pairs to the trace. */
-  pushEntries(entries: Record<string, unknown>): void {
-    if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
-      return;
-    }
-    for (const [name, value] of Object.entries(entries)) {
-      this.push(name, value);
-    }
-  }
+export type Tracer = {
+  at: FnTraceAt;
+  note: FnTakeNote;
+};
 
-  /** Return a string representation of the trace. */
-  toString(): string {
-    return this.data.join(", ");
-  }
+/**
+ * Create a trace helper for a function. `at(step)` builds a trace entry from
+ * the current diag; `note(slice)` adds to the diag for later entries.
+ * Diag objects are never mutated after creation, so entries can share them.
+ */
+export function tracer(
+  func: string,
+  initDiag: Record<string, unknown> = {},
+): Tracer {
+  let diag: Record<string, unknown> = Object.freeze({...initDiag});
+
+  return {
+    at: (step) => ({func, step, diag}),
+    note: (slice) => {
+      diag = Object.freeze({...diag, ...slice});
+    },
+  };
 }
 
 /** Shortcut: run f and unwrap it. */
 export async function attempt<T>(
-  context: string,
+  trace: TraceEntry,
   f: () => T | Promise<T>,
 ): Promise<T> {
   const rs = await tryCatch(f);
-  return unwrap(rs, context);
+  return unwrap(trace, rs);
 }
 
 /** Shortcut: run f synchronously and unwrap it. */
-export function attemptSync<T>(context: string, f: () => T): T {
+export function attemptSync<T>(trace: TraceEntry, f: () => T): T {
   const rs = tryCatchSync(f);
-  return unwrap(rs, context);
+  return unwrap(trace, rs);
+}
+
+/** Assert a condition, throwing with message if false. */
+export function assert(
+  trace: TraceEntry,
+  condition: unknown,
+  msgOnFail = "Assertion failed",
+): asserts condition {
+  if (!condition) {
+    throw errWithTrace(trace, new Error(msgOnFail));
+  }
 }
 
 /** Run f, return { error, data } object as result. */
@@ -85,195 +101,107 @@ export function ensureError(err: unknown): Error {
   if (err instanceof Error) {
     return err;
   }
-  return new Error(`Non-error thrown: ${str(err)}`, {cause: err});
+  return new Error("Non-Error value thrown", {cause: err});
 }
 
-/** Unwrap a tryCatch result, throwing with context on error. */
-export function unwrap<T>(rs: unknown, context = "Operation failed"): T {
-  if (!rs || typeof rs !== "object" || !("error" in rs) || !("data" in rs)) {
-    throw new Error(`${context}: Invalid result object`);
+/** Append a trace entry to an error and return it */
+export function errWithTrace(entry: TraceEntry, error: unknown): Error {
+  const err = ensureError(error);
+  if (hasTraces(err)) {
+    err.traces.push(entry);
+    return err;
   }
+  return Object.assign(err, {traces: [entry]});
+}
+
+function hasTraces(err: Error): err is Error & {traces: TraceEntry[]} {
+  return "traces" in err && Array.isArray(err.traces);
+}
+
+/** Unwrap a tryCatch result, throwing with trace on error. */
+export function unwrap<T>(trace: TraceEntry, rs: unknown): T {
+  if (!rs || typeof rs !== "object" || !("error" in rs) || !("data" in rs)) {
+    throw errWithTrace(
+      {
+        func: "unwrap",
+        step: "Validate result object",
+        diag: {rs, trace},
+      },
+      new Error("Invalid result object"),
+    );
+  }
+
   const result = rs as TryCatchResult<T>;
   if (result.error === null || result.error === undefined) {
     return result.data;
   }
-  const detail = (() => {
-    if (result.error instanceof Error) {
-      return result.error.message || result.error.name;
-    }
-    return str(result.error);
-  })();
-  throw new Error(`${context}: ${detail}`, {cause: result.error});
+
+  throw errWithTrace(trace, result.error);
 }
 
-/** Unwrap a tryCatch result, or recover with fallback while preserving error trace for logging. */
-export function unwrapOr<T, F>(
-  rs: unknown,
-  fallback: F | ((err: Error) => F),
-  onError?: (err: Error) => void,
-): T | F {
-  if (!rs || typeof rs !== "object" || !("error" in rs) || !("data" in rs)) {
-    throw new Error("[unwrapOr]: Invalid result object");
+export type ObjectInspectOptions = Record<string, unknown>;
+
+export type ErrmsgConfig = {
+  /** Print the whole message on one line instead of one trace per line. */
+  oneline?: boolean;
+  /** Overrides for the options passed to object-inspect. */
+  objectInspectOverride?: ObjectInspectOptions;
+};
+
+/** Format an error as a string, including its trace if present. */
+export function errmsg(err: unknown, config: ErrmsgConfig = {}): string {
+  const override = config.objectInspectOverride;
+  if (!(err instanceof Error)) {
+    return `Non-Error value thrown: ${inspect(err, override)}`;
   }
-  const result = rs as TryCatchResult<T>;
-  if (result.error === null || result.error === undefined) {
-    return result.data;
+
+  const message = formatHeadline(err);
+  if (!hasTraces(err)) {
+    return message;
   }
-  if (onError && typeof onError === "function") {
-    onError(result.error);
-  }
-  if (typeof fallback === "function") {
-    return (fallback as (err: Error) => F)(result.error);
-  }
-  return fallback;
+
+  const lines = formatTraceLines(err.traces, override);
+  return config.oneline
+    ? joinSingleLine(message, lines)
+    : joinMultiline(message, lines);
 }
 
-/** Assert a condition, throwing with message if false. */
-export function assert(
-  condition: unknown,
-  msg = "Assertion failed",
-): asserts condition {
-  if (!condition) {
-    const err = new Error(msg);
-    const captureStackTrace = (Error as any).captureStackTrace;
-    if (captureStackTrace) {
-      // Hide assert and everything called inside it from the trace
-      captureStackTrace(err, assert);
-    }
-    throw err;
-  }
+function formatHeadline(err: Error): string {
+  return `${err.name || "Error"}: ${err.message || "(no message)"}`;
 }
 
-/** Safely stringify a value, returning a fallback string on error. */
-export function str(v: unknown): string {
-  if (typeof v === "string") {
-    return v;
-  }
-  if (
-    v === undefined ||
-    v === null ||
-    typeof v === "boolean" ||
-    typeof v === "number" ||
-    typeof v === "symbol"
-  ) {
-    return String(v);
-  }
-  if (typeof v === "bigint") {
-    return `${v}n`;
-  }
-  if (v instanceof Error) {
-    return v.message ? `${v.name}: ${v.message}` : v.name;
-  }
-  if (v instanceof RegExp || v instanceof Date) {
-    return String(v);
-  }
-  try {
-    const res = JSON.stringify(v);
-    return res === undefined ? String(v) : res;
-  } catch (err) {
-    return `Unstringifiable: ${err instanceof Error ? err.message : "circular or invalid value"}`;
-  }
+/** Format traces outermost first. */
+function formatTraceLines(
+  traces: TraceEntry[],
+  override?: ObjectInspectOptions,
+): string[] {
+  const formatEntry = (trace: TraceEntry) =>
+    `[${trace.func}] <${trace.step}> diag=${inspect(trace.diag, override)}`;
+  return traces.map(formatEntry).reverse();
 }
 
-function isAggregate(e: unknown): e is AggregateError {
-  return e instanceof AggregateError && Array.isArray(e.errors);
+function joinSingleLine(message: string, lines: string[]): string {
+  const traceStr = lines.length > 0 ? lines.join(" -> ") : NO_TRACE;
+  return `${message}; Traces: ${traceStr}`;
 }
 
-/** Combine multiple errors into one AggregateError (or return the only error as-is). */
-export function aggregate(errors: unknown[], message?: string): Error {
-  const errs = errors.map(ensureError);
-  if (errs.length === 1 && !message) {
-    return errs[0];
-  }
-  return new AggregateError(errs, message ?? `${errs.length} errors occurred`);
+function joinMultiline(message: string, lines: string[]): string {
+  const indentLine = (line: string) => `    ${line}`;
+  const indented = (lines.length > 0 ? lines : [NO_TRACE]).map(indentLine);
+  return [message, "Traces:", ...indented].join("\n");
 }
 
-function errmsgInner(err: unknown, seen: WeakSet<object>): string {
-  const msgs: string[] = [];
-  let e: unknown = err;
+const NO_TRACE = "(no trace)";
 
-  while (e !== undefined && e !== null) {
-    const isObj = typeof e === "object" || typeof e === "function";
-    if (isObj) {
-      if (seen.has(e)) {
-        msgs.push("[Circular error cause]");
-        break;
-      }
-      seen.add(e);
-    }
-    if (e instanceof Error) {
-      let m = e.message ? `${e.name}: ${e.message}` : e.name || "Unknown error";
-      if (isAggregate(e) && e.errors.length > 0) {
-        m += ` [${e.errors.map((x) => errmsgInner(x, seen)).join("; ")}]`;
-      }
-      msgs.push(m);
-    } else {
-      msgs.push(`Non-error thrown: ${str(e)}`);
-    }
-    e = isObj ? (e as {cause?: unknown}).cause : undefined;
-  }
-
-  return msgs.join(" <- ");
-}
-
-/**
- * Return a single-line, stack-free message chain of an error and its causes, joined by " <- ".
- * AggregateError members are listed in brackets, separated by "; ".
- * Meant for tool/user-facing output; use errstr for logs (stacks, multi-line).
- */
-export function errmsg(err: unknown): string {
-  const out = errmsgInner(err, new WeakSet<object>());
-  return out || `Non-error thrown: ${str(err)}`;
-}
-
-function errstrInner(err: unknown, seen: WeakSet<object>): string {
-  const strs: string[] = [];
-  let e: any = err;
-
-  while (e !== undefined && e !== null) {
-    const isObj = typeof e === "object" || typeof e === "function";
-    if (isObj) {
-      if (seen.has(e)) {
-        strs.push("[Circular error cause]");
-        break;
-      }
-      seen.add(e);
-    }
-
-    let s = "";
-    takemsg: {
-      if (!(e instanceof Error)) {
-        s = `Non-error thrown: ${str(e)}`;
-        break takemsg;
-      }
-      const header = e.message ? `${e.name}: ${e.message}` : e.name;
-      if (!e.stack) {
-        s = header || "Unknown error";
-      } else {
-        const stack = e.stack.trim();
-        s =
-          e.message && !stack.includes(header) ? `${header}\n${stack}` : stack;
-      }
-      if (isAggregate(e) && e.errors.length > 0) {
-        const items = e.errors.map((x, i) => {
-          const body = errstrInner(x, seen).replace(/\n/g, "\n    ");
-          return `  [${i + 1}/${e.errors.length}] ${body}`;
-        });
-        s += `\nAggregated errors:\n${items.join("\n")}`;
-      }
-    }
-
-    strs.push(s);
-    e = isObj ? e.cause : undefined;
-  }
-
-  return strs.join("\nCaused by: ");
-}
-
-/** Return a string representation of an error, including its causes and aggregated errors. */
-export function errstr(err: unknown): string {
-  if (err === undefined || err === null) {
-    return `Non-error thrown: ${str(err)}`;
-  }
-  return errstrInner(err, new WeakSet<object>());
+function inspect(value: unknown, override?: ObjectInspectOptions): string {
+  return objectInspect(value, {
+    quoteStyle: "double",
+    maxStringLength: 200,
+    maxCollectionLength: 20,
+    customInspect: true,
+    indent: null,
+    numericSeparator: false,
+    multilineStrings: false,
+    ...override,
+  });
 }

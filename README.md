@@ -1,6 +1,6 @@
 # unhappy
 
-Small, dependency-free error-handling helpers for TypeScript. Errors carry context, `catch` never sees a non-`Error`, and failures print as readable one-liners or full logs.
+Small error-handling helpers for TypeScript. Errors carry a structured trace (function, step and diagnostic values), `catch` never sees a non-`Error`, and failures print as readable one-liners.
 
 ```sh
 npm install unhappy
@@ -8,32 +8,49 @@ npm install unhappy
 
 ```ts
 import {
-  assert, attempt, attemptSync, tryCatch, tryCatchSync,
-  unwrap, unwrapOr, ensureError, aggregate, errmsg, errstr, str, Trace,
+  assert,
+  attempt,
+  attemptSync,
+  tryCatch,
+  tryCatchSync,
+  unwrap,
+  ensureError,
+  errWithTrace,
+  errmsg,
+  tracer,
+} from "unhappy";
+import type {
+  TryCatchResult
+  TraceEntry,
+  FnTraceAt,
+  FnTakeNote,
+  Tracer,
+  ErrmsgConfig,
 } from "unhappy";
 ```
+
+The only runtime dependency is [`object-inspect`](https://www.npmjs.com/package/object-inspect), used to format `diag` values.
 
 ## Recommended pattern
 
 `unhappy` works best as part of a defensive programming style:
 
-- Treat all external input as `unknown` and parse it once, at the boundary, into a trusted class (`Item.new()` / `Item.parse(raw)`).
-- Wrap every fallible call in `attempt` / `attemptSync` with a context message.
+- Treat all external input as `unknown` and parse it once, at the boundary, into a trusted type.
+- Start each function with `tracer(func, diag)`, which gives you `at` (build a trace entry) and `note` (add to the diagnostics).
+- Wrap every fallible call in `attempt` / `attemptSync` with a trace entry.
+- Record values into `diag` as they become known, so every error says where it happened and with which values.
 - Check invariants with `assert`.
-- Build context with a local `fmsg()` plus a `Trace`, so every error says where it happened and with which values.
 
 ```ts
 import {readFile} from "node:fs/promises";
-import {assert, attempt, errmsg, str, Trace} from "unhappy";
+import {assert, attempt, errmsg, tracer} from "unhappy";
 
 async function loadConfig(path: string): Promise<string> {
-  const fmsg = (...m: (string | Trace)[]) => `[loadConfig] ${m.join("; ")}`;
-  const trc = Trace.new();
-  trc.push("path", path);
+  const {at, note} = tracer("loadConfig", {path});
 
-  const text = await attempt(fmsg("Read file", trc), () => readFile(path, "utf8"));
-  trc.push("length", text.length);
-  assert(text.trim() !== "", fmsg("Empty config", trc));
+  const text = await attempt(at("Read file"), () => readFile(path, "utf8"));
+  note({length: text.length});
+  assert(at("Validate config"), text.trim() !== "", "Empty config");
   return text;
 }
 
@@ -41,87 +58,108 @@ try {
   await loadConfig("/etc/app.json");
 } catch (err) {
   console.error(errmsg(err));
-  // Error: [loadConfig] Read file; path=/etc/app.json: ENOENT ... <- Error: ENOENT ...
+  // Error: ENOENT: no such file or directory, open '/etc/app.json'
+  // Traces:
+  //     [loadConfig] <Read file> diag={ path: "/etc/app.json" }
 }
 ```
 
+`at` captures the diagnostics as they are when it is called, so call `note` before the `at` that should include those values. `tracer` is optional: a `TraceEntry` is just `{func, step, diag}`, and you can write one by hand.
+
 The full pattern, with rules, parsing classes and a checklist, is in **[docs/defensive.md](docs/defensive.md)**. Read it first if you are starting a new project.
 
-For code structure (early exits, shallow nesting, small functions), see **[docs/linearity.md](docs/linearity.md)**. For plain JavaScript projects (no TypeScript), use **[docs/linearity-js.md](docs/linearity-js.md)**.
+For code structure (early exits, shallow nesting, small functions), see **[docs/linearity.md](docs/linearity.md)**.
 
 ## API
 
+### Types
+
+```ts
+type TryCatchResult<T> = {error: null; data: T} | {error: Error; data: null};
+type TraceEntry = {func: string; step: string; diag: Record<string, unknown>};
+type FnTraceAt = (step: string) => TraceEntry;
+type FnTakeNote = (slice: Record<string, unknown>) => void;
+type Tracer = {at: FnTraceAt; note: FnTakeNote};
+type ErrmsgConfig = {
+  oneline?: boolean;
+  objectInspectOverride?: ObjectInspectOptions;
+};
+```
+
 ### Running code
 
-| Function | Description |
-| --- | --- |
-| `tryCatch(f)` | Runs `f` (sync or async). Resolves to `{error: null, data}` or `{error, data: null}`. Never throws. |
-| `tryCatchSync(f)` | Same, for synchronous `f`. |
-| `attempt(context, f)` | Runs `f` and returns its value. On failure throws `Error("<context>: <detail>")` with the original error as `cause`. |
-| `attemptSync(context, f)` | Synchronous `attempt`. |
+| Function                | Description                                                                                         |
+| ----------------------- | --------------------------------------------------------------------------------------------------- |
+| `tryCatch(f)`           | Runs `f` (sync or async). Resolves to `{error: null, data}` or `{error, data: null}`. Never throws. |
+| `tryCatchSync(f)`       | Same, for synchronous `f`.                                                                          |
+| `attempt(trace, f)`     | Runs `f` and returns its value. On failure, appends `trace` to the original error and rethrows it.  |
+| `attemptSync(trace, f)` | Synchronous `attempt`.                                                                              |
 
 ```ts
 const {error, data} = await tryCatch(() => fetchUser(id));
-if (error) return handle(error);
+if (error) {
+  throw errWithTrace(at("Fetch user"), error);
+}
 ```
 
-Non-`Error` throws (strings, objects, `undefined`) are wrapped by `ensureError` as `Error("Non-error thrown: ...")` with the raw value in `cause`, so `error` is always an `Error`.
+Non-`Error` throws (strings, objects, `undefined`) are wrapped by `ensureError` as `Error("Non-Error value thrown")` with the raw value in `cause`, so `error` is always an `Error`.
 
-### Unwrapping results
+### Traces
 
-- `unwrap(result, context?)` returns `data`, or throws `Error("<context>: <detail>")` with `cause`. Throws `Invalid result object` if `result` isn't a `{error, data}` object.
-- `unwrapOr(result, fallback, onError?)` returns `data`, or `fallback` (a value, or a function `(err) => value`). `onError` is called first, for logging.
+Every function that takes a trace (`attempt`, `attemptSync`, `assert`, `unwrap`, `errWithTrace`) takes it as the first argument.
 
-```ts
-const port = unwrapOr(tryCatchSync(() => parsePort(raw)), 3000, (e) => console.warn(errmsg(e)));
-```
+- `tracer(func, diag?)` returns `{at, note}`. `at(step)` builds a `TraceEntry` `{func, step, diag}` from the current diagnostics. `note(slice)` merges `slice` into the diagnostics for entries built afterwards. Earlier entries are unaffected, and diagnostics are never mutated in place, so `at` doesn't copy. Nested objects are shared, not cloned.
+- `errWithTrace(entry, error)` appends `entry` to `error.traces` (creating the array if needed) and returns the same error object. Non-`Error` values are wrapped first. Use it to throw: `throw errWithTrace(at("Check cart"), new Error("Cart is locked"))`.
+- `unwrap(trace, result)` returns `data`, or throws the result's error with `trace` appended. If `result` isn't a `{error, data}` object, it throws `Invalid result object`.
+
+Because `errWithTrace` mutates the error, don't call it again on an error that `attempt` or `unwrap` already traced in the same function; that records a duplicate entry.
 
 ### Assertions
 
-`assert(condition, message?)` throws `Error(message)` (default `"Assertion failed"`) when the condition is falsy. It narrows types (`asserts condition`) and omits itself from the stack trace.
+`assert(trace, condition, message?)` throws `Error(message)` (default `"Assertion failed"`) with `trace` attached when the condition is falsy. It narrows types (`asserts condition`).
 
 ```ts
-assert(typeof id === "string", "Invalid id");
+assert(at("Validate id"), typeof id === "string", "Invalid id");
 id.trim(); // narrowed to string
 ```
 
 ### Formatting
 
-- `str(value)` stringifies anything safely: strings as-is, `10n` for bigints, `Name: message` for errors, JSON for objects. It never throws; circular values give `Unstringifiable: ...`.
-- `errmsg(err)` is a single-line, stack-free chain of the error and its causes, joined by ` <- `. Use it for user or tool output.
-- `errstr(err)` is the multi-line version with stacks, `Caused by:` sections and numbered aggregated errors. Use it for logs.
-
-Both handle circular causes and non-error values.
+`errmsg(err, config?)` accepts optional `{oneline?: boolean; objectInspectOverride?: object}`. By default the output is `Name: message`, then `Traces:` and one indented trace per line. With `oneline: true`, everything is on a single line. `objectInspectOverride` overrides the `object-inspect` options (e.g. `{maxStringLength: 1000}`). The one-line form is `Name: message; Traces: ...` when the error has traces. Traces are listed outermost first, joined by `->`, as `[func] <step> diag=...`. Diagnostic values are formatted with `object-inspect` (long strings and collections are truncated). Non-`Error` values give `Non-Error value thrown: <inspected value>`.
 
 ```ts
-errmsg(new Error("top", {cause: new TypeError("mid")}));
-// "Error: top <- TypeError: mid"
+errmsg(new Error("boom"));
+// "Error: boom"
+
+const err = errWithTrace(
+  {
+    func: "run",
+    step: "Start",
+    diag: {id: 1},
+  },
+  new Error("boom"),
+);
+errmsg(err);
+// 'Error: boom
+// Traces:
+//     [run] <Start> diag={ id: 1 }'
+errmsg(err, {oneline: true});
+// 'Error: boom; Traces: [run] <Start> diag={ id: 1 }'
 ```
 
-### Aggregate errors
+## Migrating from 1.0.x
 
-`aggregate(errors, message?)` combines errors into an `AggregateError` (non-errors are wrapped). A single error with no message is returned as-is. The default message is `"N errors occurred"`.
+The API changed from string contexts to trace entries.
 
-```ts
-const results = await Promise.allSettled(jobs);
-const failures = results.flatMap((r) => (r.status === "rejected" ? [r.reason] : []));
-if (failures.length) throw aggregate(failures, "Some jobs failed");
-```
-
-`errmsg` lists members in brackets (`AggregateError: msg [Error: a; TypeError: b]`). `errstr` prints each with `[i/n]`.
-
-### Trace
-
-`Trace` collects `key=value` pairs to attach to error messages.
-
-```ts
-const trc = Trace.new();
-trc.push("url", url);
-trc.pushEntries({retries: 3, user});
-`${trc}`; // "url=..., retries=3, user=..."
-```
-
-Values are formatted with `str`. Empty names are ignored.
+| Before                      | Now                                                                                                              |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `attempt("context", f)`     | `attempt(at("step"), f)`; the original error is rethrown with `traces` instead of being wrapped in a new `Error` |
+| `unwrap(rs, "context")`     | `unwrap(at("step"), rs)`                                                                                         |
+| `assert(cond, msg)`         | `assert(at("step"), cond, msg)`                                                                                  |
+| `Trace`, `str`              | Removed. Use `diag` objects.                                                                                     |
+| `unwrapOr`                  | Removed. Use `tryCatch` and check `error`.                                                                       |
+| `aggregate`, `errstr`       | Removed.                                                                                                         |
+| Error chains joined by `<-` | `errmsg` prints traces joined by `->`                                                                            |
 
 ## Development
 

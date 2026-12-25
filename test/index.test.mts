@@ -1,20 +1,25 @@
 import {test, describe} from "node:test";
 import assert from "node:assert/strict";
 import {
-  Trace,
-  aggregate,
   assert as check,
   attempt,
   attemptSync,
   ensureError,
+  errWithTrace,
   errmsg,
-  errstr,
-  str,
   tryCatch,
+  tracer,
   tryCatchSync,
   unwrap,
-  unwrapOr,
 } from "../dist/index.js";
+
+const t = (step = "s", diag: Record<string, unknown> = {}) => ({
+  func: "f",
+  step,
+  diag,
+});
+
+const tracesOf = (e: unknown) => (e as {traces?: unknown[]}).traces;
 
 describe("tryCatch / tryCatchSync", () => {
   test("returns data on success", async () => {
@@ -36,12 +41,13 @@ describe("tryCatch / tryCatchSync", () => {
       throw err;
     });
     assert.equal(b.error, err);
+    assert.equal(b.data, null);
   });
 
   test("wraps non-error throws", async () => {
     const rs = await tryCatch(() => Promise.reject("oops"));
     assert.ok(rs.error instanceof Error);
-    assert.equal(rs.error.message, "Non-error thrown: oops");
+    assert.equal(rs.error.message, "Non-Error value thrown");
     assert.equal(rs.error.cause, "oops");
   });
 });
@@ -51,200 +57,226 @@ describe("ensureError", () => {
     const e = new TypeError("x");
     assert.equal(ensureError(e), e);
   });
-  test("wraps other values", () => {
+  test("wraps other values, keeping them as cause", () => {
     const e = ensureError({a: 1});
-    assert.equal(e.message, 'Non-error thrown: {"a":1}');
+    assert.equal(e.message, "Non-Error value thrown");
     assert.deepEqual(e.cause, {a: 1});
   });
 });
 
-describe("unwrap / attempt", () => {
-  test("returns data", () => {
-    assert.equal(unwrap({error: null, data: 5}), 5);
+describe("errWithTrace", () => {
+  test("attaches a traces array to a fresh error", () => {
+    const e = new Error("x");
+    const out = errWithTrace(t("one"), e);
+    assert.equal(out, e);
+    assert.deepEqual(tracesOf(out), [t("one")]);
   });
-  test("throws with context and cause", () => {
-    const cause = new Error("inner");
-    assert.throws(
-      () => unwrap({error: cause, data: null}, "ctx"),
-      (e: Error) => e.message === "ctx: inner" && e.cause === cause,
-    );
+  test("appends to existing traces in order", () => {
+    const e = errWithTrace(t("one"), new Error("x"));
+    errWithTrace(t("two"), e);
+    assert.deepEqual(tracesOf(e), [t("one"), t("two")]);
   });
-  test("rejects invalid result objects", () => {
-    for (const bad of [null, undefined, 1, {}, {error: null}]) {
-      assert.throws(() => unwrap(bad, "ctx"), /ctx: Invalid result object/);
-    }
-  });
-  test("attempt and attemptSync", async () => {
-    assert.equal(await attempt("c", async () => 1), 1);
-    assert.equal(
-      attemptSync("c", () => 2),
-      2,
-    );
-    await assert.rejects(
-      attempt("c", () => {
-        throw new Error("no");
-      }),
-      /c: no/,
-    );
-    assert.throws(
-      () =>
-        attemptSync("c", () => {
-          throw new Error("no");
-        }),
-      /c: no/,
-    );
+  test("wraps non-errors", () => {
+    const e = errWithTrace(t(), "raw");
+    assert.ok(e instanceof Error);
+    assert.equal(e.cause, "raw");
+    assert.equal(tracesOf(e)?.length, 1);
   });
 });
 
-describe("unwrapOr", () => {
-  test("returns data when ok", () => {
-    assert.equal(unwrapOr({error: null, data: 1}, 9), 1);
+describe("unwrap", () => {
+  test("returns data", () => {
+    assert.equal(unwrap(t(), {error: null, data: 5}), 5);
   });
-  test("returns fallback value or calls fallback fn", () => {
-    const rs = {error: new Error("e"), data: null};
-    assert.equal(unwrapOr(rs, 9), 9);
+  test("returns falsy data", () => {
+    assert.equal(unwrap(t(), {error: null, data: 0}), 0);
+  });
+  test("throws the original error with trace attached", () => {
+    const cause = new Error("inner");
+    const trace = t("step");
+    try {
+      unwrap(trace, {error: cause, data: null});
+      assert.fail("should throw");
+    } catch (e) {
+      assert.equal(e, cause);
+      assert.deepEqual(tracesOf(e), [trace]);
+    }
+  });
+  test("rejects invalid result objects", () => {
+    for (const bad of [null, undefined, 1, {}, {error: null}]) {
+      assert.throws(
+        () => unwrap(t(), bad),
+        (e: Error) =>
+          e.message === "Invalid result object" &&
+          (tracesOf(e) as {func: string}[])[0].func === "unwrap",
+      );
+    }
+  });
+});
+
+describe("attempt / attemptSync", () => {
+  test("return data", async () => {
+    assert.equal(await attempt(t(), async () => 1), 1);
     assert.equal(
-      unwrapOr(rs, (e: Error) => e.message),
-      "e",
+      attemptSync(t(), () => 2),
+      2,
     );
   });
-  test("calls onError", () => {
-    const seen: string[] = [];
-    unwrapOr({error: new Error("e"), data: null}, 0, (e) =>
-      seen.push(e.message),
+  test("attempt rejects with trace attached", async () => {
+    const trace = t("async");
+    await assert.rejects(
+      attempt(trace, () => {
+        throw new Error("no");
+      }),
+      (e: Error) => e.message === "no" && tracesOf(e)![0] === trace,
     );
-    assert.deepEqual(seen, ["e"]);
   });
-  test("rejects invalid result", () => {
-    assert.throws(() => unwrapOr({}, 1), /Invalid result object/);
+  test("attemptSync throws with trace attached", () => {
+    const trace = t("sync");
+    assert.throws(
+      () =>
+        attemptSync(trace, () => {
+          throw new Error("no");
+        }),
+      (e: Error) => e.message === "no" && tracesOf(e)![0] === trace,
+    );
+  });
+  test("non-error throws are wrapped", () => {
+    assert.throws(
+      () =>
+        attemptSync(t(), () => {
+          throw "raw";
+        }),
+      (e: Error) => e.message === "Non-Error value thrown" && e.cause === "raw",
+    );
   });
 });
 
 describe("assert", () => {
   test("passes on truthy", () => {
-    assert.doesNotThrow(() => check(1));
+    assert.doesNotThrow(() => check(t(), 1));
   });
   test("throws default and custom message", () => {
-    assert.throws(() => check(false), /Assertion failed/);
-    assert.throws(() => check(0, "custom"), /custom/);
+    assert.throws(() => check(t(), false), /Assertion failed/);
+    assert.throws(() => check(t(), 0, "custom"), /custom/);
   });
-  test("hides assert frame from stack", () => {
+  test("attaches trace", () => {
+    const trace = t("chk");
     try {
-      check(false);
+      check(trace, null);
+      assert.fail("should throw");
     } catch (e) {
-      assert.ok(!(e as Error).stack!.split("\n")[1].includes("assert"));
+      assert.deepEqual(tracesOf(e), [trace]);
     }
   });
 });
 
-describe("str", () => {
-  test("primitives", () => {
-    assert.equal(str("a"), "a");
-    assert.equal(str(null), "null");
-    assert.equal(str(undefined), "undefined");
-    assert.equal(str(1), "1");
-    assert.equal(str(true), "true");
-    assert.equal(str(10n), "10n");
-    assert.equal(str(Symbol("s")), "Symbol(s)");
+describe("errmsg", () => {
+  test("error without traces", () => {
+    assert.equal(errmsg(new Error("a")), "Error: a");
+    assert.equal(errmsg(new TypeError("a")), "TypeError: a");
   });
-  test("errors, dates, regexps, objects", () => {
-    assert.equal(str(new Error("m")), "Error: m");
-    assert.equal(str(/x/g), "/x/g");
-    assert.equal(str({a: [1]}), '{"a":[1]}');
+  test("empty message", () => {
+    assert.equal(errmsg(new Error("")), "Error: (no message)");
+  });
+  test("non-errors", () => {
+    assert.equal(errmsg("x"), 'Non-Error value thrown: "x"');
+    assert.equal(errmsg(null), "Non-Error value thrown: null");
+    assert.equal(errmsg({a: 1}), "Non-Error value thrown: { a: 1 }");
+  });
+  test("formats traces, outermost first", () => {
+    const e = errWithTrace(t("inner", {id: 1}), new Error("a"));
+    errWithTrace(t("outer"), e);
     assert.equal(
-      str(() => 1),
-      String(() => 1),
+      errmsg(e, {oneline: true}),
+      'Error: a; Traces: [f] <outer> diag={} -> [f] <inner> diag={ id: 1 }',
     );
   });
-  test("circular objects do not throw", () => {
-    const o: any = {};
-    o.self = o;
-    assert.match(str(o), /^Unstringifiable/);
+  test("is idempotent and does not mutate traces", () => {
+    const e = errWithTrace(t("inner"), new Error("a"));
+    errWithTrace(t("outer"), e);
+    const first = errmsg(e);
+    assert.equal(errmsg(e), first);
+    assert.deepEqual(
+      (tracesOf(e) as {step: string}[]).map((x) => x.step),
+      ["inner", "outer"],
+    );
+  });
+  test("truncates long strings in diag", () => {
+    const e = errWithTrace(t("s", {big: "x".repeat(500)}), new Error("a"));
+    assert.ok(errmsg(e).length < 400);
   });
 });
 
-describe("errmsg", () => {
-  test("single error", () => {
-    assert.equal(errmsg(new Error("a")), "Error: a");
+describe("tracer", () => {
+  test("at builds a trace entry from func, step and initial diag", () => {
+    const {at} = tracer("fn", {a: 1});
+    assert.deepEqual(at("step"), {func: "fn", step: "step", diag: {a: 1}});
   });
-  test("cause chain", () => {
-    const e = new Error("top", {cause: new TypeError("mid", {cause: "raw"})});
+
+  test("initDiag is optional", () => {
+    assert.deepEqual(tracer("fn").at("s").diag, {});
+  });
+
+  test("note adds to diag for later entries only", () => {
+    const {at, note} = tracer("fn", {a: 1});
+    const before = at("before");
+    note({b: 2});
+    const after = at("after");
+    assert.deepEqual(before.diag, {a: 1});
+    assert.deepEqual(after.diag, {a: 1, b: 2});
+  });
+
+  test("note overrides existing keys", () => {
+    const {at, note} = tracer("fn", {a: 1});
+    note({a: 2});
+    assert.deepEqual(at("s").diag, {a: 2});
+  });
+
+  test("does not change when the caller mutates initDiag", () => {
+    const init: Record<string, unknown> = {a: 1};
+    const {at} = tracer("fn", init);
+    init["a"] = 2;
+    assert.deepEqual(at("s").diag, {a: 1});
+  });
+
+  test("entries work with attempt and show up in errmsg", async () => {
+    const {at, note} = tracer("fn", {path: "/x"});
+    note({length: 3});
+    await assert.rejects(
+      attempt(at("Read"), () => Promise.reject(new Error("boom"))),
+      (err) => {
+        assert.match(errmsg(err), /\[fn\] <Read> diag=\{ path: "\/x", length: 3 \}/);
+        return true;
+      },
+    );
+  });
+});
+
+describe("errmsg config", () => {
+  test("prints one trace per line by default, outermost first", () => {
+    const e = errWithTrace(t("inner"), new Error("a"));
+    errWithTrace(t("outer"), e);
     assert.equal(
       errmsg(e),
-      "Error: top <- TypeError: mid <- Non-error thrown: raw",
+      "Error: a\nTraces:\n    [f] <outer> diag={}\n    [f] <inner> diag={}",
     );
   });
-  test("circular cause", () => {
-    const a: any = new Error("a");
-    a.cause = a;
-    assert.equal(errmsg(a), "Error: a <- [Circular error cause]");
-  });
-  test("non-errors", () => {
-    assert.equal(errmsg("x"), "Non-error thrown: x");
-    assert.equal(errmsg(null), "Non-error thrown: null");
-  });
-  test("aggregate errors", () => {
-    const e = new AggregateError([new Error("a"), new TypeError("b")], "multi");
-    assert.equal(errmsg(e), "AggregateError: multi [Error: a; TypeError: b]");
-  });
-});
 
-describe("errstr", () => {
-  test("includes stack and causes", () => {
-    const s = errstr(new Error("top", {cause: new Error("root")}));
-    assert.match(s, /Error: top\n\s+at /);
-    assert.match(s, /\nCaused by: Error: root/);
-  });
-  test("non-errors", () => {
-    assert.equal(errstr(undefined), "Non-error thrown: undefined");
-    assert.equal(errstr(5), "Non-error thrown: 5");
-  });
-  test("circular cause", () => {
-    const a: any = new Error("a");
-    a.cause = a;
-    assert.match(errstr(a), /Caused by: \[Circular error cause\]$/);
-  });
-  test("aggregate errors", () => {
-    const e = new AggregateError([new Error("a"), "b"], "multi");
-    const s = errstr(e);
-    assert.match(s, /Aggregated errors:/);
-    assert.match(s, /\[1\/2\] Error: a/);
-    assert.match(s, /\[2\/2\] Non-error thrown: b/);
-  });
-});
-
-describe("aggregate", () => {
-  test("combines errors", () => {
-    const e = aggregate([new Error("a"), "b"], "msg") as AggregateError;
-    assert.ok(e instanceof AggregateError);
-    assert.equal(e.message, "msg");
-    assert.equal(e.errors.length, 2);
-    assert.ok(e.errors.every((x) => x instanceof Error));
-  });
-  test("default message", () => {
+  test("oneline prints everything on one line", () => {
+    const e = errWithTrace(t("inner"), new Error("a"));
+    errWithTrace(t("outer"), e);
     assert.equal(
-      aggregate([new Error("a"), new Error("b")]).message,
-      "2 errors occurred",
+      errmsg(e, {oneline: true}),
+      "Error: a; Traces: [f] <outer> diag={} -> [f] <inner> diag={}",
     );
   });
-  test("single error without message passes through", () => {
-    const e = new Error("a");
-    assert.equal(aggregate([e]), e);
-  });
-});
 
-describe("Trace", () => {
-  test("collects entries", () => {
-    const t = Trace.new();
-    t.push("a", 1);
-    t.pushEntries({b: "x", c: null});
-    assert.equal(t.toString(), "a=1, b=x, c=null");
-  });
-  test("ignores empty names and bad entries", () => {
-    const t = new Trace();
-    t.push("", 1);
-    t.pushEntries(null as any);
-    t.pushEntries([1] as any);
-    assert.equal(t.toString(), "");
+  test("objectInspectOverride overrides inspect options", () => {
+    const e = errWithTrace(t("s", {big: "x".repeat(50)}), new Error("a"));
+    assert.match(
+      errmsg(e, {objectInspectOverride: {maxStringLength: 5}}),
+      /"xxxxx"\.\.\. 45 more characters/,
+    );
   });
 });
