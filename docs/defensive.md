@@ -8,7 +8,7 @@ Fail loudly and early, with enough context to diagnose. Use the utilities from `
 2. **Wrap every fallible call** in `attempt`/`attemptSync` or `tryCatch`/`tryCatchSync`. Never swallow an error silently: either propagate it with a trace, or handle it explicitly (e.g. log it and continue).
 3. **Trace on the way out.** Always throw `errWithTrace(trace, originalError)`. Never throw an error without a trace.
 4. **Build the `diag` object as you go.** Record values into it (with `note`) as they become known.
-5. **`assert` assumptions and invariants** with a trace entry. It throws and narrows types.
+5. **`assert` assumptions and invariants** with a trace entry. It throws and narrows types. Keep the condition simple: see the `assert` condition rule in "Linear, readable code". 
 6. **Parse at boundaries once.** Data at a boundary is `unknown` until parsed into a trusted type. Trusted data after parsing can be passed around without re-validation. Boundary examples: CLI args, env vars, files, user inputs, raw database records, external API results, etc.
 7. **No `any`.** Use `unknown` plus parsing.
 
@@ -97,13 +97,18 @@ const rawItems: unknown = await attempt(
 );
 assert(
   at("Validate rawItems"),
-  Array.isArray(rawItems) && rawItems.length > 0,
+  isNonEmptyArray(rawItems),
   "Expected non-empty array of rawItems",
 );
 note({rawItems: rawItems.length});
 return rawItems.map((raw, i) =>
   attemptSync(at(`Parse rawItems[${i}]`), () => Item.parse(raw)),
 );
+
+// A compound condition (&&, ||) is split into a function named by intent.
+function isNonEmptyArray(v: unknown): v is unknown[] {
+  return Array.isArray(v) && v.length > 0;
+}
 ```
 
 Note: `tracer` never mutates a diagnostics object after creating it, so `at` is cheap and entries can share it. The copy happens in `note`. Nested objects are not copied, so do not mutate them after recording them.
